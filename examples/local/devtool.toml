@@ -1,0 +1,14 @@
+[python]
+version = "3.15"
+requirements = "requirements.txt"
+
+[app]
+setup = ["python", "init_db.py"]
+start = ["python", "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8080"]
+port = 8080
+health_path = "/healthz"
+health_timeout = 10
+
+[env]
+file = ".env"
+required = ["LOCAL_DB_PATH"]

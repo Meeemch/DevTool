@@ -1,0 +1,9 @@
+.venv/
+.devtool/
+__pycache__/
+*.egg-info/
+build/
+dist/
+.env
+.codex
+AGENTS.md

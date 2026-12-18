@@ -1,0 +1,419 @@
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from urllib.request import urlopen
+
+
+VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
+SOURCE = Path(__file__).resolve().parents[1] / "src"
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.env = {**os.environ, "PYTHONPATH": str(SOURCE)}
+        self.env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent), os.defpath))
+        self.env["PIP_NO_INDEX"] = "1"
+        self.env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+
+    def config(self, version=VERSION, port=None, setup="pass"):
+        (self.root / "devtool.toml").write_text(
+            f'[python]\nversion="{version}"\nrequirements="requirements.txt"\n'
+            f'[app]\nsetup=["python", "-c", "{setup}"]\n'
+            'start=["python", "app.py"]\n'
+            + (f"port={port}\n" if port else ""),
+            encoding="utf-8",
+        )
+
+    def command(self, *args):
+        return [sys.executable, "-m", "devtool", *args]
+
+    def cli(self, *args):
+        return subprocess.run(self.command(*args), cwd=self.root, env=self.env,
+                              capture_output=True, text=True, timeout=30)
+
+    def start(self):
+        output = tempfile.TemporaryFile(mode="w+t")
+        self.addCleanup(output.close)
+        proc = subprocess.Popen(self.command("up"), cwd=self.root, env=self.env,
+                                stdout=output, stderr=subprocess.STDOUT)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=15)
+
+        self.addCleanup(cleanup)
+        return proc, output
+
+    def wait_http(self, proc, output, port):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and proc.poll() is None:
+            try:
+                with urlopen(f"http://127.0.0.1:{port}", timeout=0.3) as response:
+                    return response.read()
+            except OSError:
+                time.sleep(0.05)
+        output.seek(0)
+        self.fail(output.read())
+
+    def test_doctor_aggregates_errors_without_changes(self):
+        self.config(version="99.7")
+        result = self.cli("doctor")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Python 99.7", result.stderr)
+        self.assertIn("requirements.txt", result.stderr)
+        self.assertEqual({f.name for f in self.root.iterdir()}, {"devtool.toml"})
+
+    def test_doctor_does_not_execute_project_interpreters(self):
+        self.config()
+        (self.root / "requirements.txt").touch()
+        venv = self.root / ".venv"
+        executable = venv / "bin" / "python"
+        executable.parent.mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text(f"home = /usr/bin\nversion = {VERSION}.0\n")
+        marker = self.root / "executed"
+        script = f'#!/bin/sh\ntouch "{marker}"\n'
+        executable.write_text(script)
+        executable.chmod(0o755)
+        path_python = self.root / f"python{VERSION}"
+        path_python.write_text(script)
+        path_python.chmod(0o755)
+        self.env["PATH"] = os.pathsep.join((str(self.root), self.env["PATH"]))
+        result = self.cli("doctor")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(".venv повреждена", result.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_doctor_resolves_interpreter_behind_path_shim(self):
+        self.config()
+        (self.root / "requirements.txt").touch()
+        with tempfile.TemporaryDirectory() as directory:
+            shim = Path(directory) / f"python{VERSION}"
+            shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+            shim.chmod(0o755)
+            self.env["PATH"] = directory
+            first = self.cli("doctor")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertNotIn(str(shim), first.stdout)
+            subprocess.run([sys.executable, "-m", "venv", self.root / ".venv"], check=True)
+            second = self.cli("doctor")
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn(".venv готова", second.stdout)
+
+    def test_doctor_reuses_venv_from_second_path_interpreter(self):
+        self.config()
+        (self.root / "requirements.txt").touch()
+        subprocess.run([sys.executable, "-m", "venv", self.root / ".venv"], check=True)
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / f"python{VERSION}"
+            report = shlex.quote(json.dumps([VERSION, str(first)]))
+            first.write_text(f"#!/bin/sh\nprintf '%s\\n' {report}\n")
+            first.chmod(0o755)
+            self.env["PATH"] = os.pathsep.join((directory, self.env["PATH"]))
+            result = self.cli("doctor")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(first), result.stdout)
+        self.assertIn(".venv готова", result.stdout)
+
+    def test_version_and_init(self):
+        from_version = self.cli("--version")
+        self.assertEqual(from_version.returncode, 0, from_version.stderr)
+        self.assertRegex(from_version.stdout, r"^devtool [0-9]+\.[0-9]+\.[0-9]+\n$")
+        result = self.cli("init")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = self.root / "devtool.toml"
+        original = config.read_bytes()
+        self.assertIn(b'["python", "main.py"]', original)
+        (self.root / "requirements.txt").touch()
+        self.assertEqual(self.cli("doctor").returncode, 0)
+        self.assertEqual(self.cli("init").returncode, 1)
+        self.assertEqual(config.read_bytes(), original)
+        config.unlink()
+        target = self.root / "missing-target"
+        config.symlink_to(target)
+        self.assertEqual(self.cli("init").returncode, 1)
+        self.assertFalse(target.exists())
+
+    def test_doctor_rejects_env_errors_without_exposing_values(self):
+        self.config()
+        (self.root / "requirements.txt").touch()
+        config = self.root / "devtool.toml"
+        with config.open("a") as stream:
+            stream.write('[env]\nfile=".env"\nrequired=["MISSING_DEVTOOL_TEST"]\n')
+        env_file = self.root / ".env"
+        env_file.write_text('SECRET="do-not-print\nSECRET=hide-this-too\nSECRET=duplicate-secret\n')
+        result = self.cli("doctor")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("MISSING_DEVTOOL_TEST", result.stderr)
+        self.assertIn("строке 1", result.stderr)
+        for value in ("do-not-print", "hide-this-too", "duplicate-secret"):
+            self.assertNotIn(value, result.stdout + result.stderr)
+        self.assertEqual(self.cli("up").returncode, 1)
+        self.assertFalse((self.root / ".venv").exists())
+
+    def test_dotenv_cannot_replace_virtual_environment_path(self):
+        self.config()
+        (self.root / "requirements.txt").touch()
+        with (self.root / "devtool.toml").open("a") as stream:
+            stream.write('[env]\nfile=".env"\n')
+        (self.root / ".env").write_text("PATH=/unexpected-python-location\n")
+        self.env.pop("PATH")
+        result = self.cli("doctor")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("строка 1", result.stderr)
+        self.assertNotIn("/unexpected-python-location", result.stdout + result.stderr)
+        self.assertFalse((self.root / ".venv").exists())
+
+    def test_dotenv_values_reach_setup_and_app_with_parent_priority(self):
+        self.config(setup="import os; assert os.environ['DEVTOOL_FROM_FILE'] == 'from file'")
+        with (self.root / "devtool.toml").open("a") as stream:
+            stream.write('[env]\nfile=".env"\nrequired=["DEVTOOL_FROM_FILE", "DEVTOOL_OVERLAY"]\n')
+        (self.root / "requirements.txt").touch()
+        (self.root / ".env").write_text(
+            '# comment\nDEVTOOL_FROM_FILE = "from file"\nDEVTOOL_OVERLAY=shadowed\n'
+            "DEVTOOL_LITERAL='x=# y'\n"
+        )
+        (self.root / "app.py").write_text(
+            "import os\n"
+            "assert os.environ['DEVTOOL_FROM_FILE'] == 'from file'\n"
+            "assert os.environ['DEVTOOL_OVERLAY'] == 'from parent'\n"
+            "assert os.environ['DEVTOOL_LITERAL'] == 'x=# y'\n"
+        )
+        self.env["DEVTOOL_OVERLAY"] = "from parent"
+        check = self.cli("doctor")
+        self.assertEqual(check.returncode, 0, check.stderr)
+        result = self.cli("up")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        contents = self.cli("logs").stdout
+        self.assertNotIn("from file", contents)
+        self.assertNotIn("from parent", contents)
+
+    def test_bad_arguments(self):
+        self.assertEqual(self.cli("invalid").returncode, 2)
+
+    def test_setup_failure_releases_lock(self):
+        self.config(setup="raise SystemExit(17)")
+        (self.root / "requirements.txt").touch()
+        (self.root / "app.py").write_text("from pathlib import Path; Path('started').touch()")
+        result = self.cli("up")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("код 17", result.stderr)
+        self.assertFalse((self.root / "started").exists())
+        self.config()
+        self.assertEqual(self.cli("up").returncode, 0)
+
+    def test_down_rejects_symlink_to_another_project(self):
+        state = self.root / ".devtool"
+        state.mkdir(mode=0o700)
+        with tempfile.TemporaryDirectory(dir="/tmp") as other:
+            target = Path(other) / "control.sock"
+            with socket.socket(socket.AF_UNIX) as unrelated:
+                unrelated.bind(str(target))
+                unrelated.listen()
+                link = state / "control.sock"
+                link.symlink_to(target)
+                result = self.cli("down")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("должен быть Unix-сокетом", result.stderr)
+                unrelated.setblocking(False)
+                with self.assertRaises(BlockingIOError):
+                    unrelated.accept()
+                self.assertTrue(link.is_symlink())
+
+    def test_stale_socket_and_parallel_preparation(self):
+        self.config(setup="import time; print('preparing', flush=True); time.sleep(60)")
+        (self.root / "requirements.txt").touch()
+        state = self.root / ".devtool"
+        state.mkdir(mode=0o700)
+        control = state / "control.sock"
+        with socket.socket(socket.AF_UNIX) as stale:
+            previous = Path.cwd()
+            try:
+                os.chdir(self.root)
+                stale.bind(".devtool/control.sock")
+            finally:
+                os.chdir(previous)
+        self.assertEqual(self.cli("down").returncode, 0)
+        process, output = self.start()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and process.poll() is None:
+            if b"preparing" in os.pread(output.fileno(), 65536, 0):
+                break
+            time.sleep(0.05)
+        else:
+            output.seek(0)
+            self.fail(output.read())
+        self.assertFalse(control.exists())
+        self.assertEqual(self.cli("up").returncode, 1)
+        preparing = self.cli("down")
+        self.assertEqual(preparing.returncode, 1)
+        self.assertIn("подготовка", preparing.stderr)
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(timeout=12), 1)
+        self.assertEqual(self.cli("down").returncode, 0)
+
+    def wait_status(self, state, proc, output):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and proc.poll() is None:
+            if self.cli("status").stdout.strip() == state:
+                return
+            time.sleep(0.1)
+        output.seek(0)
+        self.fail(output.read())
+
+    def health_config(self, port, timeout=10):
+        self.config(port=port)
+        with (self.root / "devtool.toml").open("a") as config:
+            config.write(f'health_path="/healthz"\nhealth_timeout={timeout}\n')
+
+    def test_up_releases_lock_when_descendant_keeps_output_open(self):
+        self.config()
+        (self.root / "requirements.txt").touch()
+        (self.root / "writer.py").write_text(
+            "import os, time\n"
+            "end = time.monotonic() + 6\n"
+            "while time.monotonic() < end:\n"
+            "    os.write(1, b'x' * 4096)\n"
+            "    time.sleep(0.01)\n"
+        )
+        (self.root / "app.py").write_text(
+            "from pathlib import Path\n"
+            "import subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, 'writer.py'])\n"
+            "end = time.monotonic() + 6\n"
+            "while not Path('release').exists() and time.monotonic() < end:\n"
+            "    time.sleep(0.01)\n"
+        )
+        proc, output = self.start()
+        self.wait_status("running", proc, output)
+        (self.root / "release").touch()
+        self.assertEqual(proc.wait(timeout=3), 0)
+        self.assertEqual(self.cli("status").stdout.strip(), "stopped")
+
+    def test_log_write_error_stops_child(self):
+        script = """
+import errno
+from pathlib import Path
+import sys
+from devtool.process import RunError, Runner
+
+class FailingLog:
+    writes = 0
+
+    def write(self, data):
+        self.writes += 1
+        if self.writes > 1:
+            raise OSError(errno.ENOSPC, "test disk full")
+        return len(data)
+
+with Runner(Path.cwd(), FailingLog()) as runner:
+    try:
+        runner.run("test", [sys.executable, "-c",
+                            "import time; print('child', flush=True); time.sleep(15)"], env={})
+    except RunError as error:
+        print(error)
+    else:
+        raise SystemExit(1)
+"""
+        result = subprocess.run([sys.executable, "-c", script], cwd=self.root, env=self.env,
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("test disk full", result.stdout)
+
+    def test_health_config_validation(self):
+        self.config()
+        with (self.root / "devtool.toml").open("a") as config:
+            config.write('health_path="https://example.test"\nhealth_timeout=nan\n')
+        result = self.cli("doctor")
+        self.assertEqual(result.returncode, 1)
+        for field in ("health_path", "health_timeout", "app.port"):
+            self.assertIn(field, result.stderr)
+
+    def test_health_status_and_logs(self):
+        self.assertEqual(self.cli("status").stdout.strip(), "stopped")
+        self.assertEqual(self.cli("logs").returncode, 1)
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", 0))
+            port = holder.getsockname()[1]
+        self.health_config(port)
+        (self.root / "requirements.txt").touch()
+        (self.root / "app.py").write_text(
+            "from http.server import HTTPServer, SimpleHTTPRequestHandler\n"
+            "print('app output', flush=True)\n"
+            f"HTTPServer(('127.0.0.1', {port}), SimpleHTTPRequestHandler).serve_forever()\n"
+        )
+        proc, output = self.start()
+        self.wait_status("starting", proc, output)
+        (self.root / "healthz").write_text("ok")
+        self.wait_status("ready", proc, output)
+        (self.root / "devtool.toml").write_text("invalid")
+        self.assertEqual(self.cli("status").stdout.strip(), "ready")
+        self.assertIn("app output", self.cli("logs").stdout)
+        self.assertIn("Приложение готово.", self.cli("logs", "--tail", "1").stdout)
+        self.assertEqual(self.cli("down").returncode, 0)
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(self.cli("status").stdout.strip(), "stopped")
+
+        (self.root / "healthz").unlink()
+        self.health_config(port, timeout=0.6)
+        result = self.cli("up")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("не ответило HTTP 2xx", result.stderr)
+        self.assertIn("не ответило HTTP 2xx", self.cli("logs").stdout)
+        self.assertEqual(self.cli("status").stdout.strip(), "stopped")
+
+        self.health_config(port)
+        proc, output = self.start()
+        self.wait_status("starting", proc, output)
+        self.assertEqual(self.cli("down").returncode, 0)
+        self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_http_lifecycle(self):
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", 0))
+            holder.listen()
+            port = holder.getsockname()[1]
+            self.config(port=port)
+            (self.root / "requirements.txt").touch()
+            result = self.cli("doctor")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"Порт {port} уже занят", result.stderr)
+            self.assertEqual(self.cli("up").returncode, 1)
+            self.assertFalse((self.root / ".venv").exists())
+            self.assertEqual(self.cli("down").returncode, 0)
+            self.assertNotEqual(holder.getsockname()[1], 0)
+
+        (self.root / "app.py").write_text(
+            "from http.server import HTTPServer, SimpleHTTPRequestHandler\n"
+            f"HTTPServer(('127.0.0.1', {port}), SimpleHTTPRequestHandler).serve_forever()\n"
+        )
+        (self.root / "index.html").write_text("persistent data")
+        first, output = self.start()
+        self.assertEqual(self.wait_http(first, output, port), b"persistent data")
+        self.assertEqual(self.cli("up").returncode, 1)
+        (self.root / "devtool.toml").write_text("invalid")
+        stopped = self.cli("down")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(first.wait(timeout=5), 0)
+        self.assertEqual(self.cli("down").returncode, 0)
+        self.assertFalse((self.root / ".devtool/control.sock").exists())
+        venv = self.root / ".venv"
+        marker = venv / "keep"
+        marker.touch()
+        self.config(port=port)
+        second, output = self.start()
+        self.assertEqual(self.wait_http(second, output, port), b"persistent data")
+        self.assertTrue(marker.exists())
+        second.send_signal(signal.SIGINT)
+        self.assertEqual(second.wait(timeout=12), 0)
