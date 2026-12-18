@@ -1,0 +1,12 @@
+[python]
+version = "3.12"
+requirements = "requirements.txt"
+
+[env]
+file = ".env"
+required = ["THUMBNAIL_MAX_SIDE"]
+
+[app]
+start = ["python", "-m", "flask", "--app", "app:app", "run", "--host", "127.0.0.1", "--port", "8084", "--no-reload", "--no-debugger"]
+port = 8084
+health_path = "/healthz"

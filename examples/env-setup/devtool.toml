@@ -1,0 +1,13 @@
+[python]
+version = "3.11"
+requirements = "requirements.txt"
+
+[env]
+file = ".env"
+required = ["COUNTER_DB"]
+
+[app]
+setup = ["python", "setup_db.py"]
+start = ["python", "app.py"]
+port = 8082
+health_path = "/healthz"

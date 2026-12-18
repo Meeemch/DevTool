@@ -159,6 +159,97 @@ devtool logs --tail 20
 
 `status`, `logs` и `down` используют локальные файлы состояния без чтения TOML. При новом запуске после получения блокировки DevTool заменяет `.devtool/run.log`. В журнал попадают этапы подготовки и объединённый вывод stdout и stderr дочерних команд. Доступный терминал получает вывод сразу. При длительной блокировке терминала или канала перенаправления DevTool может пропустить часть вывода в этом канале. Полный вывод доступен в журнале, который сохраняется после остановки.
 
+## Автономные примеры
+
+Для обоих примеров достаточно установленного DevTool и Python. Конфиги указывают Python 3.11. Если у вас установлена другая версия Python 3.11+, поменяйте `python.version` в копии конфига на свою версию в формате `X.Y`.
+
+Скопируйте только исходники в чистые каталоги. Выполните из корня DevTool.
+
+```bash
+demo_dir=$(mktemp -d)
+mkdir "$demo_dir/http" "$demo_dir/env-setup"
+cp examples/http/{app.py,devtool.toml,requirements.txt} "$demo_dir/http/"
+cp examples/env-setup/{app.py,devtool.toml,requirements.txt,setup_db.py} "$demo_dir/env-setup/"
+cp examples/env-setup/.env.example "$demo_dir/env-setup/.env"
+printf '%s\n' "$demo_dir"
+```
+
+### HTTP и проверка готовности
+
+В каталоге `http` запустите `devtool doctor` и `devtool up`. Из второго терминала в той же папке выполните.
+
+```bash
+devtool status
+curl --fail http://127.0.0.1:8081/healthz
+curl --fail http://127.0.0.1:8081/
+devtool logs --tail 10
+devtool down
+```
+
+После запуска состояние должно стать `ready`. Запросы вернут JSON со статусом `ok` и приветствием соответственно.
+
+### Файл окружения, подготовка и SQLite
+
+В каталоге `env-setup` запустите `devtool doctor` и `devtool up`. Значение `COUNTER_DB` из `.env` задаёт файл базы. Перед каждым запуском `setup_db.py` создаёт таблицу и начальную запись, если их ещё нет.
+
+Из второго терминала в той же папке проверьте готовность и увеличьте счётчик.
+
+```bash
+devtool status
+curl --fail http://127.0.0.1:8082/healthz
+curl --fail http://127.0.0.1:8082/counter
+curl --fail -X POST http://127.0.0.1:8082/counter
+devtool down
+```
+
+В чистой копии счётчик изменится с 0 на 1. После повторного `devtool up` запрос `GET /counter` вернёт 1, поскольку повторная подготовка сохраняет значение. Завершите пример командой `devtool down`.
+
+## Примеры с зависимостями из PyPI
+
+Эти проекты используют Python 3.12. Если у вас установлен Python 3.13, поменяйте `python.version` в копиях конфигов на `3.13`. Для первого запуска нужен доступ к PyPI или настроенному зеркалу. Версии прямых зависимостей указаны в `requirements.txt` каждого проекта.
+
+Скопируйте исходники в чистые папки из корня DevTool.
+
+```bash
+deps_demo_dir=$(mktemp -d)
+mkdir "$deps_demo_dir/tasks-api" "$deps_demo_dir/thumbnails"
+cp examples/tasks-api/{app.py,devtool.toml,requirements.txt,setup_db.py} "$deps_demo_dir/tasks-api/"
+cp examples/thumbnails/{app.py,devtool.toml,requirements.txt} "$deps_demo_dir/thumbnails/"
+cp examples/thumbnails/.env.example "$deps_demo_dir/thumbnails/.env"
+printf '%s\n' "$deps_demo_dir"
+```
+
+### API задач на FastAPI, SQLAlchemy и Uvicorn
+
+В каталоге `tasks-api` запустите `devtool doctor` и `devtool up`. DevTool установит пакеты, подготовит SQLite и запустит Uvicorn на порту 8083. Из другого терминала в той же папке выполните.
+
+```bash
+devtool status
+.venv/bin/python -m pip list
+curl --fail http://127.0.0.1:8083/healthz
+curl --fail --json '{"title":"Проверить DevTool"}' http://127.0.0.1:8083/tasks
+curl --fail http://127.0.0.1:8083/tasks
+devtool down
+```
+
+Список должен содержать созданную задачу. Повторный `devtool up` сохранит её в `tasks.sqlite3`. Интерактивная схема API доступна на `http://127.0.0.1:8083/docs`.
+
+### Генератор миниатюр на Flask и Pillow
+
+В каталоге `thumbnails` запустите `devtool doctor` и `devtool up`. Файл `.env` задаёт максимальную длину стороны миниатюры. Из другого терминала в той же папке выполните.
+
+```bash
+devtool status
+.venv/bin/python -m pip list
+curl --fail http://127.0.0.1:8084/healthz
+.venv/bin/python -c "from PIL import Image; Image.new('RGB', (400, 200), 'navy').save('sample.jpg')"
+curl --fail -F 'image=@sample.jpg' http://127.0.0.1:8084/thumbnail --output thumbnail.png
+.venv/bin/python -c "from PIL import Image; print(Image.open('thumbnail.png').size)"
+devtool down
+```
+
+С настройкой из `.env.example` размер результата составит `128 × 64`. Допустимы файлы JPEG и PNG. Сервер принимает запросы до 4 МиБ и изображения до 16 мегапикселей. Сервис формирует итоговый PNG в памяти. Werkzeug может временно сохранить входную загрузку на диск при разборе запроса. Сервис не хранит загрузки после обработки.
+
 ## Демонстрация на LOCAL
 
 1. Установите DevTool из wheel и проверьте `devtool --version`.

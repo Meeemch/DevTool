@@ -1,0 +1,8 @@
+[python]
+version = "3.11"
+requirements = "requirements.txt"
+
+[app]
+start = ["python", "app.py"]
+port = 8081
+health_path = "/healthz"

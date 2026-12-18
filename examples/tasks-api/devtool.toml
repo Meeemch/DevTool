@@ -1,0 +1,9 @@
+[python]
+version = "3.12"
+requirements = "requirements.txt"
+
+[app]
+setup = ["python", "setup_db.py"]
+start = ["python", "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", "8083"]
+port = 8083
+health_path = "/healthz"
