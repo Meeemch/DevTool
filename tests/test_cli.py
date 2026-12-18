@@ -1,3 +1,5 @@
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
@@ -9,7 +11,6 @@ import sys
 import tempfile
 import time
 import unittest
-from urllib.request import urlopen
 
 
 VERSION = f"{sys.version_info.major}.{sys.version_info.minor}"
@@ -56,16 +57,40 @@ class CliTest(unittest.TestCase):
         self.addCleanup(cleanup)
         return proc, output
 
+    def http_fixture(self, port):
+        (self.root / "app.py").write_text(
+            "from http.server import SimpleHTTPRequestHandler\n"
+            "import socket\n"
+            "from socketserver import TCPServer\n"
+            "def forbid_reverse_lookup(*args):\n"
+            "    raise AssertionError('HTTP fixture must not reverse-resolve the loopback address')\n"
+            "socket.getfqdn = forbid_reverse_lookup\n"
+            "class LoopbackServer(TCPServer):\n"
+            "    allow_reuse_address = True\n"
+            f"with LoopbackServer(('127.0.0.1', {port}), SimpleHTTPRequestHandler) as server:\n"
+            "    print('app output', flush=True)\n"
+            "    server.serve_forever()\n"
+        )
+
     def wait_http(self, proc, output, port):
         deadline = time.monotonic() + 20
+        last_result = "no request attempted"
         while time.monotonic() < deadline and proc.poll() is None:
             try:
-                with urlopen(f"http://127.0.0.1:{port}", timeout=0.3) as response:
-                    return response.read()
-            except OSError:
-                time.sleep(0.05)
+                with closing(HTTPConnection("127.0.0.1", port, timeout=0.3)) as connection:
+                    connection.request("GET", "/")
+                    with connection.getresponse() as response:
+                        if 200 <= response.status < 300:
+                            return response.read()
+                        last_result = f"HTTP {response.status} {response.reason}"
+            except (OSError, HTTPException) as error:
+                last_result = f"{type(error).__name__}: {error}"
+            time.sleep(0.05)
         output.seek(0)
-        self.fail(output.read())
+        self.fail(
+            f"Loopback HTTP failed on port {port}; devtool exit: {proc.poll()}; "
+            f"last result: {last_result}\n{output.read()}"
+        )
 
     def test_doctor_aggregates_errors_without_changes(self):
         self.config(version="99.7")
@@ -348,11 +373,7 @@ with Runner(Path.cwd(), FailingLog()) as runner:
             port = holder.getsockname()[1]
         self.health_config(port)
         (self.root / "requirements.txt").touch()
-        (self.root / "app.py").write_text(
-            "from http.server import HTTPServer, SimpleHTTPRequestHandler\n"
-            "print('app output', flush=True)\n"
-            f"HTTPServer(('127.0.0.1', {port}), SimpleHTTPRequestHandler).serve_forever()\n"
-        )
+        self.http_fixture(port)
         proc, output = self.start()
         self.wait_status("starting", proc, output)
         (self.root / "healthz").write_text("ok")
@@ -394,10 +415,7 @@ with Runner(Path.cwd(), FailingLog()) as runner:
             self.assertEqual(self.cli("down").returncode, 0)
             self.assertNotEqual(holder.getsockname()[1], 0)
 
-        (self.root / "app.py").write_text(
-            "from http.server import HTTPServer, SimpleHTTPRequestHandler\n"
-            f"HTTPServer(('127.0.0.1', {port}), SimpleHTTPRequestHandler).serve_forever()\n"
-        )
+        self.http_fixture(port)
         (self.root / "index.html").write_text("persistent data")
         first, output = self.start()
         self.assertEqual(self.wait_http(first, output, port), b"persistent data")
