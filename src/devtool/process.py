@@ -176,6 +176,10 @@ def peek_exit(child):
     # Keep the group leader unreaped so its process-group ID cannot be reused.
     if child.returncode is not None:
         return child.returncode
+    if sys.platform == "darwin" and not hasattr(os, "waitid"):
+        from ._darwin import peek_exit as peek_darwin_exit
+
+        return peek_darwin_exit(child.pid)
     state = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
     if state is None or not state.si_pid:
         return None

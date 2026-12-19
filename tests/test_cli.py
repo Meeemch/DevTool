@@ -18,6 +18,41 @@ SOURCE = Path(__file__).resolve().parents[1] / "src"
 
 
 class CliTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS")
+    def test_peek_exit_without_os_waitid_keeps_child_waitable(self):
+        script = """
+import os
+import signal
+import subprocess
+import sys
+import time
+from devtool.process import peek_exit
+
+if hasattr(os, "waitid"):
+    del os.waitid
+
+for status in (7, -signal.SIGTERM):
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read(); sys.exit(7)"],
+        stdin=subprocess.PIPE,
+    ) as child:
+        assert peek_exit(child) is None
+        if status < 0:
+            child.terminate()
+        child.stdin.close()
+        deadline = time.monotonic() + 5
+        while peek_exit(child) is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert peek_exit(child) == status
+        assert peek_exit(child) == status
+        assert child.wait(timeout=5) == status
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=self.root, env=self.env,
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
