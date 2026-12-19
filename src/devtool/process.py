@@ -1,5 +1,5 @@
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
 import fcntl
 import http.client
@@ -170,6 +170,28 @@ def poll_health(port, path, deadline, cancelled, ready):
             connection.close()
         cancelled.wait(0.15)
 
+
+
+def peek_exit(child):
+    # Keep the group leader unreaped so its process-group ID cannot be reused.
+    if child.returncode is not None:
+        return child.returncode
+    state = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if state is None or not state.si_pid:
+        return None
+    return state.si_status if state.si_code == os.CLD_EXITED else -state.si_status
+
+
+def signal_group(child, number):
+    if child.returncode is None:
+        try:
+            os.killpg(child.pid, number)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # Darwin returns EPERM when the group contains only a zombie.
+            if peek_exit(child) is None:
+                raise
 
 class Runner:
     def __init__(self, root, log):
@@ -364,3 +386,127 @@ class Runner:
             finally:
                 cancelled.set()
                 CONTROL.unlink(missing_ok=True)
+
+    def stack(self, services, env):
+        children = []
+        cancelled = threading.Event()
+        requester = None
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(os.fspath(CONTROL))
+            try:
+                listener.listen()
+                listener.settimeout(0.1)
+                with ExitStack() as readers:
+                    try:
+                        remaining = iter(services)
+                        pending = None
+                        ready = threading.Event()
+                        ready.set()
+                        state = "starting"
+                        while not self.interrupted:
+                            self.check_log()
+                            for service, child in children:
+                                if (code := peek_exit(child)) is not None:
+                                    raise RunError(f"[{service.name}] Сервис завершился с кодом {code}.")
+                            if state == "starting" and ready.is_set():
+                                if pending:
+                                    self.report(f"[{pending.name}] Сервис готов.")
+                                pending = next(remaining, None)
+                                if pending is None:
+                                    state = "ready"
+                                    self.report("Все сервисы готовы.")
+                                else:
+                                    child = readers.enter_context(
+                                        self.child(f"[{pending.name}] Запуск сервиса", pending.start, env)
+                                    )
+                                    children.append((pending, child))
+                                    deadline = time.monotonic() + pending.health_timeout
+                                    ready = threading.Event()
+                                    if pending.port is None:
+                                        ready.set()
+                                    else:
+                                        threading.Thread(
+                                            target=poll_service,
+                                            args=(pending, deadline, cancelled, ready),
+                                            daemon=True,
+                                        ).start()
+                            elif state == "starting" and time.monotonic() >= deadline:
+                                raise RunError(
+                                    f"[{pending.name}] Сервис не готов за {pending.health_timeout:g} с. "
+                                    "Проверьте devtool logs."
+                                )
+
+                            try:
+                                connection, _ = listener.accept()
+                            except TimeoutError:
+                                continue
+                            with connection:
+                                connection.settimeout(0.25)
+                                try:
+                                    with connection.makefile("rb") as stream:
+                                        request = stream.read(len(STATUS) + 1)
+                                    if request == STOP:
+                                        requester = socket.socket(fileno=os.dup(connection.fileno()))
+                                        break
+                                    if request == STATUS:
+                                        connection.sendall(state.encode("ascii"))
+                                except OSError:
+                                    continue
+                    finally:
+                        cancelled.set()
+                        listener.close()
+                        CONTROL.unlink(missing_ok=True)
+                        self.stop_stack(children)
+                if requester is not None:
+                    try:
+                        requester.sendall(STOPPED)
+                    except OSError:
+                        pass
+            finally:
+                if requester is not None:
+                    requester.close()
+                CONTROL.unlink(missing_ok=True)
+
+    def stop_stack(self, children):
+        if not children:
+            return
+        ordered = list(reversed(children))
+        deadline = time.monotonic() + STOP_TIMEOUT
+        # Give foreground supervisors such as PostgreSQL time to stop their workers.
+        for _, child in ordered:
+            if peek_exit(child) is None:
+                try:
+                    os.kill(child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        remaining = ordered.copy()
+        while remaining and time.monotonic() < deadline - 0.25:
+            for entry in remaining[:]:
+                _, child = entry
+                if peek_exit(child) is not None:
+                    signal_group(child, signal.SIGTERM)
+                    remaining.remove(entry)
+            if remaining:
+                time.sleep(0.05)
+        for _, child in remaining:
+            signal_group(child, signal.SIGTERM)
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+        for _, child in ordered:
+            signal_group(child, signal.SIGKILL)
+        for _, child in ordered:
+            child.wait()
+        for service, _ in remaining:
+            self.report(f"[{service.name}] Сервис завершён принудительно.")
+
+
+def poll_service(service, deadline, cancelled, ready):
+    if service.health_path:
+        poll_health(service.port, service.health_path, deadline, cancelled, ready)
+        return
+    while not cancelled.is_set() and (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with socket.create_connection(("127.0.0.1", service.port), timeout=min(0.25, remaining)):
+                ready.set()
+                return
+        except OSError:
+            cancelled.wait(0.15)

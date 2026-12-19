@@ -1,0 +1,26 @@
+[python]
+version = "3.12"
+requirements = "requirements.txt"
+
+[[services]]
+name = "database"
+start = ["python", "database.py"]
+port = 55432
+health_timeout = 30
+
+[[services]]
+name = "backend"
+start = ["python", "backend.py"]
+port = 8086
+health_path = "/healthz"
+health_timeout = 15
+
+[[services]]
+name = "frontend"
+start = ["python", "frontend.py"]
+port = 8087
+health_path = "/healthz"
+
+[verify]
+command = ["python", "verify.py"]
+timeout = 15

@@ -19,3 +19,11 @@ include examples/thumbnails/app.py
 include examples/thumbnails/devtool.toml
 include examples/thumbnails/requirements.txt
 include examples/thumbnails/.gitignore
+include examples/full-stack/.gitignore
+include examples/full-stack/backend.py
+include examples/full-stack/database.py
+include examples/full-stack/devtool.toml
+include examples/full-stack/frontend.py
+include examples/full-stack/index.html
+include examples/full-stack/requirements.txt
+include examples/full-stack/verify.py

@@ -38,3 +38,50 @@ jobs:
           cd devtool-demo
           "$PIPX_BIN_DIR/devtool" init
           test -s devtool.toml
+  full-stack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv pipx postgresql-16
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+      - name: Install DevTool with pipx
+        run: pipx install .
+      - name: Verify frontend, backend and PostgreSQL
+        working-directory: examples/full-stack
+        shell: bash
+        run: |
+          devtool doctor
+          devtool up > up.log 2>&1 &
+          runner=$!
+          cleanup() {
+            code=$?
+            trap - EXIT
+            if kill -0 "$runner" 2>/dev/null; then
+              devtool down || kill "$runner"
+            fi
+            wait "$runner" || true
+            if [[ "$code" != 0 ]]; then
+              cat up.log
+            fi
+            exit "$code"
+          }
+          trap cleanup EXIT
+          for attempt in {1..120}; do
+            if ! kill -0 "$runner" 2>/dev/null; then
+              exit 1
+            fi
+            if [[ "$(devtool status)" == ready ]]; then
+              break
+            fi
+            sleep 1
+          done
+          [[ "$(devtool status)" == ready ]]
+          devtool verify
+          devtool down
+          wait "$runner"
+          [[ "$(devtool status)" == stopped ]]

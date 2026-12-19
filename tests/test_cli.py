@@ -400,6 +400,75 @@ with Runner(Path.cwd(), FailingLog()) as runner:
         self.assertEqual(self.cli("down").returncode, 0)
         self.assertEqual(proc.wait(timeout=5), 0)
 
+    def stack_config(self, second_start, verification):
+        (self.root / "requirements.txt").touch()
+        (self.root / "devtool.toml").write_text(
+            f'[python]\nversion="{VERSION}"\nrequirements="requirements.txt"\n'
+            '[[services]]\nname="first"\nstart=["python", "first.py"]\n'
+            '[[services]]\nname="second"\n'
+            f'start={json.dumps(second_start)}\n'
+            f'[verify]\ncommand={json.dumps(verification)}\ntimeout=2\n'
+        )
+        (self.root / "first.py").write_text(
+            "from pathlib import Path\nimport signal, time\n"
+            "def stop(*args):\n"
+            "    Path('first.stopped').touch()\n"
+            "    raise SystemExit(0)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "Path('first.running').touch()\n"
+            "while True: time.sleep(0.1)\n"
+        )
+
+    def test_stack_verify_and_stop(self):
+        self.stack_config(["python", "-c", "import time; time.sleep(60)"],
+                          ["python", "-c", "from pathlib import Path; assert Path('first.running').exists()"])
+        self.assertEqual(self.cli("verify").returncode, 1)
+        proc, output = self.start()
+        self.wait_status("ready", proc, output)
+        deadline = time.monotonic() + 2
+        while not (self.root / "first.running").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        verified = self.cli("verify")
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        (self.root / ".venv").rename(self.root / "hidden-venv")
+        missing = self.cli("verify")
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertIn(".venv", missing.stderr)
+        stopped = self.cli("down")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertTrue((self.root / "first.stopped").exists())
+        self.assertEqual(self.cli("status").stdout.strip(), "stopped")
+
+    def test_stack_stops_descendant_after_leader_exits(self):
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", 0))
+            port = holder.getsockname()[1]
+        self.http_fixture(port)
+        self.stack_config(["python", "wrapper.py"], ["python", "-c", "pass"])
+        (self.root / "wrapper.py").write_text(
+            "from pathlib import Path\nimport subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, 'app.py'])\n"
+            "while not Path('exit-wrapper').exists(): time.sleep(0.02)\n"
+        )
+        (self.root / "index.html").write_text("descendant")
+        proc, output = self.start()
+        self.assertEqual(self.wait_http(proc, output, port), b"descendant")
+        (self.root / "exit-wrapper").touch()
+        self.assertEqual(proc.wait(timeout=8), 1)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+
+    def test_stack_rolls_back_after_child_exit(self):
+        self.stack_config(["python", "-c", "import time; time.sleep(0.3); raise SystemExit(7)"],
+                          ["python", "-c", "pass"])
+        result = self.cli("up")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("[second]", result.stderr)
+        self.assertIn("7", result.stderr)
+        self.assertTrue((self.root / "first.stopped").exists())
+        self.assertEqual(self.cli("status").stdout.strip(), "stopped")
+
     def test_http_lifecycle(self):
         with socket.socket() as holder:
             holder.bind(("127.0.0.1", 0))

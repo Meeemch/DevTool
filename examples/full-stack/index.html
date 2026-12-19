@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>DevTool Notes</title>
+<h1>DevTool Notes</h1>
+<form>
+  <label>Note <input name="note" required></label>
+  <button>Save and read</button>
+</form>
+<pre aria-live="polite"></pre>
+<script>
+const form = document.querySelector("form");
+const result = document.querySelector("pre");
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  try {
+    const response = await fetch("/api/notes", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({content: form.note.value})
+    });
+    if (!response.ok) throw Error("Save failed");
+    const {id} = await response.json();
+    const read = await fetch("/api/notes/" + id);
+    if (!read.ok) throw Error("Read failed");
+    result.textContent = (await read.json()).content;
+  } catch (error) {
+    result.textContent = error.message;
+  }
+});
+</script>
+</html>
