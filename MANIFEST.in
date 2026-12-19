@@ -27,3 +27,12 @@ include examples/full-stack/frontend.py
 include examples/full-stack/index.html
 include examples/full-stack/requirements.txt
 include examples/full-stack/verify.py
+include examples/compose-jobs/compose.yaml
+include examples/compose-jobs/devtool.toml
+include examples/compose-jobs/requirements.txt
+include examples/compose-jobs/api.py
+include examples/compose-jobs/migrate.py
+include examples/compose-jobs/storage.py
+include examples/compose-jobs/verify.py
+include examples/compose-jobs/worker.py
+include examples/compose-jobs/recovery.py

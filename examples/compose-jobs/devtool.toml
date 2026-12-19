@@ -1,0 +1,31 @@
+[python]
+version = "3.12"
+requirements = "requirements.txt"
+
+[[services]]
+name = "infrastructure"
+kind = "compose"
+file = "compose.yaml"
+services = ["postgres", "redis"]
+timeout = 180
+
+[[services]]
+name = "migrations"
+kind = "task"
+start = ["python", "migrate.py"]
+timeout = 20
+
+[[services]]
+name = "worker"
+on_exit = "isolate"
+start = ["python", "worker.py"]
+
+[[services]]
+name = "api"
+start = ["python", "api.py"]
+port = 8088
+health_path = "/healthz"
+
+[verify]
+command = ["python", "verify.py"]
+timeout = 20

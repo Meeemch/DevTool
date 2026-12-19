@@ -9,7 +9,7 @@ from .checks import inspect, port_error, project_ports
 from .config import initialize, load
 from .environment import app_env, find_pythons, inspect_venv, prepare
 from .dotenv import inspect_environment
-from .process import RunError, Runner, down, exclusive_run, logs, run_log, signal_group, status
+from .process import RunError, Runner, down, exclusive_run, logs, restart, run_log, signal_group, status
 
 
 def verify(root):
@@ -18,7 +18,7 @@ def verify(root):
         raise RunError(" ".join(errors))
     if config.verify is None:
         raise RunError("Добавьте [verify] и команду command в devtool.toml.")
-    if status() not in ("ready", "running"):
+    if status() not in ("ready", "running", "degraded"):
         raise RunError("Сначала запустите проект и дождитесь готовности.")
     values, errors = inspect_environment(config.env_file, config.env_required)
     if errors:
@@ -49,10 +49,15 @@ def verify(root):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="devtool", description="Подготовка и запуск Python-проектов")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("command", choices=("init", "up", "doctor", "down", "status", "logs", "verify"))
+    parser.add_argument("command", choices=("init", "up", "doctor", "down", "status", "logs", "verify", "restart"))
+    parser.add_argument("service", nargs="?")
     parser.add_argument("--tail", type=int, help="Последние N строк журнала")
     args = parser.parse_args(argv)
     command = args.command
+    if args.service and command not in ("status", "logs", "restart"):
+        parser.error("Имя сервиса допустимо только для status, logs и restart.")
+    if command == "restart" and not args.service:
+        parser.error("Укажите имя сервиса для restart.")
     if args.tail is not None and (command != "logs" or args.tail < 0 or args.tail > sys.maxsize):
         parser.error("--tail принимает неотрицательное число строк для команды logs")
 
@@ -61,10 +66,14 @@ def main(argv=None):
             print(down())
             return 0
         if command == "status":
-            print(status())
+            print(status(args.service))
             return 0
         if command == "logs":
-            logs(args.tail)
+            logs(args.tail, args.service)
+            return 0
+
+        if command == "restart":
+            print(restart(args.service))
             return 0
 
         root = Path.cwd()

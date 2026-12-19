@@ -1,8 +1,10 @@
 from dataclasses import dataclass, field
 import errno
+import os
 from pathlib import Path
 import socket
 
+from .compose import ComposeError, inspect_compose
 from .config import Service, load
 from .dotenv import inspect_environment
 from .environment import find_pythons, inspect_venv
@@ -79,6 +81,13 @@ def inspect(root: Path) -> tuple[Plan | None, list[str], list[str]]:
     errors.extend(env_errors)
     if not env_errors and (config.env_file is not None or config.env_required):
         messages.append("Переменные окружения проверены.")
+    if not errors:
+        for service in config.services:
+            if service.kind == "compose":
+                try:
+                    inspect_compose(root, service, {**os.environ, **values})
+                except ComposeError as error:
+                    errors.append(f"[{service.name}] Docker Compose: {error}")
     if errors:
         return None, messages, errors
     assert interpreters and config.version and config.requirements and (config.start or config.services)

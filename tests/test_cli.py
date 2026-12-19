@@ -475,6 +475,38 @@ with Runner(Path.cwd(), FailingLog()) as runner:
         self.assertTrue((self.root / "first.stopped").exists())
         self.assertEqual(self.cli("status").stdout.strip(), "stopped")
 
+    def test_isolated_service_can_restart_without_stopping_other_services(self):
+        self.stack_config(["python", "worker.py"], ["python", "-c", "pass"])
+        config = self.root / "devtool.toml"
+        config.write_text(config.read_text().replace('name="second"\n', 'name="second"\non_exit="isolate"\n'))
+        (self.root / "worker.py").write_text(
+            "from pathlib import Path\nimport time\n"
+            "print('worker launch', flush=True)\n"
+            "while not Path('crash').exists(): time.sleep(0.01)\n"
+            "Path('crash').unlink()\n"
+            "print('worker failure', flush=True)\n"
+            "raise SystemExit(17)\n"
+        )
+        proc, output = self.start()
+        self.wait_status("ready", proc, output)
+        (self.root / "crash").touch()
+        self.wait_status("degraded", proc, output)
+        self.assertEqual(self.cli("status", "second").stdout.strip(), "failed")
+        self.assertEqual(self.cli("status", "first").stdout.strip(), "ready")
+        self.assertFalse((self.root / "first.stopped").exists())
+        self.assertIn("worker failure", self.cli("logs", "second").stdout)
+        self.assertNotIn("worker failure", self.cli("logs", "first").stdout)
+        self.assertEqual(self.cli("verify").returncode, 0)
+        self.assertEqual(self.cli("restart", "unknown").returncode, 1)
+        restarted = self.cli("restart", "second")
+        self.assertEqual(restarted.returncode, 0, restarted.stderr)
+        self.wait_status("ready", proc, output)
+        self.assertEqual(self.cli("status", "second").stdout.strip(), "ready")
+        self.assertFalse((self.root / "first.stopped").exists())
+        self.assertEqual(self.cli("down").returncode, 0)
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(self.cli("logs", "second").stdout.count("worker launch"), 2)
+
     def test_stack_stops_descendant_after_leader_exits(self):
         with socket.socket() as holder:
             holder.bind(("127.0.0.1", 0))
@@ -503,6 +535,99 @@ with Runner(Path.cwd(), FailingLog()) as runner:
         self.assertIn("7", result.stderr)
         self.assertTrue((self.root / "first.stopped").exists())
         self.assertEqual(self.cli("status").stdout.strip(), "stopped")
+
+    def compose_fixture(self, task, timeout=5):
+        (self.root / "requirements.txt").touch()
+        (self.root / "compose.yaml").write_text("services: {}")
+        (self.root / "devtool.toml").write_text(
+            f'[python]\nversion="{VERSION}"\nrequirements="requirements.txt"\n'
+            '[[services]]\nname="storage"\nkind="compose"\nfile="compose.yaml"\n'
+            'services=["db", "redis"]\ntimeout=5\n'
+            '[[services]]\nname="migration"\nkind="task"\n'
+            f'timeout={timeout}\nstart={json.dumps(["python", "-c", task])}\n'
+        )
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        docker = bin_dir / "docker"
+        docker.write_text(f"#!{sys.executable}\n" + """
+import json
+from pathlib import Path
+import sys
+args = sys.argv[1:]
+with open('docker.log', 'a') as log:
+    print(json.dumps(args), file=log)
+if args[0] == 'ps' and Path('existing').exists():
+    print('existing-container')
+if 'config' in args:
+    print("db", "redis", sep=chr(10))
+if 'up' in args:
+    Path('compose.started').touch()
+    if Path('compose.fail').exists():
+        sys.exit(3)
+if 'down' in args:
+    Path('compose.started').unlink()
+""")
+        docker.chmod(0o755)
+        self.env["PATH"] = os.pathsep.join((str(bin_dir), self.env["PATH"]))
+
+    def compose_operations(self):
+        path = self.root / "docker.log"
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_compose_started_before_task_and_stopped_without_volumes(self):
+        self.compose_fixture(
+            "from pathlib import Path; assert Path('compose.started').exists(); Path('migrated').touch()"
+        )
+        proc, output = self.start()
+        self.wait_status("ready", proc, output)
+        self.assertTrue((self.root / "migrated").exists())
+        stopped = self.cli("down")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(proc.wait(timeout=5), 0)
+        commands = self.compose_operations()
+        startup = next(command for command in commands if "up" in command)
+        shutdown = [command for command in commands if "down" in command]
+        self.assertIn("--wait", startup)
+        self.assertEqual(len(shutdown), 1)
+        self.assertEqual(startup[:5], shutdown[0][:5])
+        self.assertNotIn("-v", shutdown[0])
+        self.assertNotIn("--volumes", shutdown[0])
+        self.assertFalse((self.root / "compose.started").exists())
+
+    def test_failing_task_rolls_back_compose(self):
+        self.compose_fixture("raise SystemExit(7)")
+        result = self.cli("up")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("[migration]", result.stderr)
+        self.assertIn("7", result.stderr)
+        self.assertFalse((self.root / "compose.started").exists())
+        self.assertEqual(self.cli("status").stdout.strip(), "stopped")
+        self.assertEqual(sum("down" in command for command in self.compose_operations()), 1)
+
+    def test_timed_out_task_rolls_back_compose(self):
+        self.compose_fixture("import time; time.sleep(60)", timeout=0.3)
+        result = self.cli("up")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("[migration]", result.stderr)
+        self.assertFalse((self.root / "compose.started").exists())
+        self.assertEqual(sum("down" in command for command in self.compose_operations()), 1)
+
+    def test_existing_compose_is_not_stopped(self):
+        self.compose_fixture("raise SystemExit(7)")
+        (self.root / "existing").touch()
+        result = self.cli("up")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("уже существуют", result.stderr)
+        self.assertFalse(any("up" in command or "down" in command for command in self.compose_operations()))
+
+    def test_partially_failed_compose_is_rolled_back(self):
+        self.compose_fixture("raise SystemExit(7)")
+        (self.root / "compose.fail").touch()
+        result = self.cli("up")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("[storage]", result.stderr)
+        self.assertFalse((self.root / "compose.started").exists())
+        self.assertEqual(sum("down" in command for command in self.compose_operations()), 1)
 
     def test_http_lifecycle(self):
         with socket.socket() as holder:

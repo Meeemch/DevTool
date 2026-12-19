@@ -5,6 +5,7 @@ import fcntl
 import http.client
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
@@ -16,6 +17,9 @@ import threading
 import time
 
 
+from .compose import ComposeError, begin, finish
+
+
 STATE = Path(".devtool")
 LOCK = STATE / "run.lock"
 CONTROL = STATE / "control.sock"
@@ -23,7 +27,10 @@ LOG = STATE / "run.log"
 STATUS = b"status"
 STOP = b"stop"
 STOPPED = b"ok"
+MAX_REQUEST = 96
+MAX_RESPONSE = 1024
 STOP_TIMEOUT = 10
+COMPOSE_CLEANUP_TIMEOUT = 20
 
 
 class RunError(Exception):
@@ -96,7 +103,7 @@ def control_request(request, timeout):
         connection.sendall(request)
         connection.shutdown(socket.SHUT_WR)
         with connection.makefile("rb") as response:
-            return response.read(16)
+            return response.read(MAX_RESPONSE + 1)
 
 
 def lock_held():
@@ -112,7 +119,7 @@ def lock_held():
 
 
 def down():
-    response = control_request(STOP, STOP_TIMEOUT + 3)
+    response = control_request(STOP, STOP_TIMEOUT + COMPOSE_CLEANUP_TIMEOUT + 3)
     if response == STOPPED:
         return "Приложение остановлено."
     if response is not None:
@@ -122,24 +129,50 @@ def down():
     return "Приложение уже остановлено."
 
 
-def status():
-    response = control_request(STATUS, 2)
-    if response in (b"starting", b"ready", b"running"):
+def service_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        raise RunError("Недопустимое имя сервиса.")
+    return name
+
+
+def named_request(command, name, timeout):
+    response = control_request(command + b" " + service_name(name).encode("ascii"), timeout)
+    if response is None:
+        raise RunError("Нет активного стека. Сначала выполните devtool up.")
+    if not response or len(response) > MAX_RESPONSE:
+        raise RunError("Стек не ответил на команду.")
+    if response.startswith(b"error "):
+        raise RunError(response[6:].decode("utf-8", errors="replace"))
+    return response.decode("ascii")
+
+
+def restart(name):
+    if named_request(b"restart", name, STOP_TIMEOUT + 3) != "ok":
+        raise RunError("Не удалось запросить перезапуск.")
+    return f"[{name}] Перезапуск выполнен. Проверьте готовность через devtool status {name}."
+
+
+def status(name=None):
+    if name is not None:
+        return named_request(STATUS, name, STOP_TIMEOUT + 3)
+    response = control_request(STATUS, STOP_TIMEOUT + 3)
+    if response in (b"starting", b"ready", b"running", b"degraded"):
         return response.decode("ascii")
     if response is not None:
         raise RunError("Не удалось получить состояние приложения.")
     return "preparing" if lock_held() else "stopped"
 
 
-def logs(tail):
+def logs(tail, name=None):
+    path = LOG if name is None else STATE / f"service-{service_name(name)}.log"
     try:
         check_state()
-        fd = os.open(LOG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError as error:
         raise RunError("Журнал ещё не создан. Сначала выполните devtool up.") from error
     with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as source:
         if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-            raise RunError(".devtool/run.log должен быть обычным файлом.")
+            raise RunError(f"{path} должен быть обычным файлом.")
         for line in source if tail is None else deque(source, maxlen=tail):
             sys.stdout.write(line)
 
@@ -149,6 +182,9 @@ def run_log():
     with tempfile.NamedTemporaryFile(dir=STATE, mode="w+b", delete=False, buffering=0) as stream:
         temporary = Path(stream.name)
         try:
+            for previous in STATE.glob("service-*.log"):
+                if previous.is_file() or previous.is_symlink():
+                    previous.unlink()
             os.replace(temporary, LOG)
             yield stream
         finally:
@@ -218,17 +254,18 @@ class Runner:
     def request_stop(self, *_):
         self.interrupted = True
 
-    def report(self, message, *, error=False):
-        self.output((message + "\n").encode("utf-8"), stream=sys.stderr if error else sys.stdout)
+    def report(self, message, *, error=False, journal=None):
+        self.output((message + "\n").encode("utf-8"), stream=sys.stderr if error else sys.stdout, journal=journal)
 
-    def output(self, data, *, stream=None):
-        pending = memoryview(data)
+    def output(self, data, *, stream=None, journal=None):
         try:
-            while pending:
-                written = self.log.write(pending)
-                if not written:
-                    raise OSError("запись не завершена")
-                pending = pending[written:]
+            for destination in (self.log, journal) if journal else (self.log,):
+                pending = memoryview(data)
+                while pending:
+                    written = destination.write(pending)
+                    if not written:
+                        raise OSError("запись не завершена")
+                    pending = pending[written:]
         except OSError as error:
             raise RunError(f"Запись в .devtool/run.log — {error}.") from error
 
@@ -245,7 +282,7 @@ class Runner:
         except (OSError, ValueError):
             pass
 
-    def copy_output(self, source, done):
+    def copy_output(self, source, done, journal):
         with source:
             deadline = None
             while True:
@@ -259,7 +296,7 @@ class Runner:
                     if not data:
                         return
                     try:
-                        self.output(data)
+                        self.output(data, journal=journal)
                     except RunError as error:
                         self.log_error = error
                         return
@@ -267,10 +304,10 @@ class Runner:
                     return
 
     @contextmanager
-    def child(self, stage, command, env):
+    def child(self, stage, command, env, *, journal=None):
         if self.interrupted:
             raise RunError("Запуск прерван.")
-        self.report(f"{stage}…")
+        self.report(f"{stage}…", journal=journal)
         try:
             child = subprocess.Popen(
                 command, cwd=self.root, env={**env, "PYTHONUNBUFFERED": "1"},
@@ -281,7 +318,7 @@ class Runner:
             raise RunError(f"{stage} — {error}. Проверьте команду и окружение.") from error
 
         done = threading.Event()
-        reader = threading.Thread(target=self.copy_output, args=(child.stdout, done))
+        reader = threading.Thread(target=self.copy_output, args=(child.stdout, done, journal))
         reader.start()
         try:
             yield child
@@ -369,7 +406,7 @@ class Runner:
                             connection.settimeout(0.25)
                             try:
                                 with connection.makefile("rb") as stream:
-                                    request = stream.read(len(STATUS) + 1)
+                                    request = stream.read(MAX_REQUEST + 1)
                             except OSError:
                                 continue
                             if request == STOP:
@@ -379,6 +416,8 @@ class Runner:
                                 response = STOPPED
                             elif request == STATUS:
                                 response = state.encode("ascii")
+                            elif request.startswith((b"status ", b"restart ")):
+                                response = b"error Named services require [[services]]."
                             else:
                                 continue
                             try:
@@ -392,75 +431,172 @@ class Runner:
                 CONTROL.unlink(missing_ok=True)
 
     def stack(self, services, env):
-        children = []
-        cancelled = threading.Event()
+        active, checks, journals = {}, {}, {}
+        states = {service.name: "pending" for service in services}
+        by_name = {service.name: service for service in services}
+        completed_startup = False
+        pending = None
+        remaining = iter(services)
         requester = None
-        with socket.socket(socket.AF_UNIX) as listener:
+        owned_compose = None
+
+        def record(service, message):
+            self.report(f"[{service.name}] {message}", journal=journals[service])
+
+        def launch(service, command):
+            with ExitStack() as reader:
+                child = reader.enter_context(
+                    self.child(f"[{service.name}] Запуск", command, env, journal=journals[service])
+                )
+                active[service] = (child, reader.pop_all())
+            states[service.name] = "starting"
+            ready, cancelled = threading.Event(), threading.Event()
+            deadline = time.monotonic() + service.health_timeout
+            checks[service] = (ready, cancelled, deadline)
+            if service.kind == "process":
+                if service.port is None:
+                    ready.set()
+                else:
+                    threading.Thread(
+                        target=poll_service, args=(service, deadline, cancelled, ready), daemon=True,
+                    ).start()
+
+        def reap(service):
+            child, reader = active[service]
+            try:
+                self.stop_stack([(service, child)])
+            finally:
+                active.pop(service)
+                if check := checks.pop(service, None):
+                    check[1].set()
+                reader.close()
+
+        def failed(service, message):
+            if not completed_startup or (service.on_exit == "stop" and service not in restarting):
+                raise RunError(f"[{service.name}] {message}")
+            reap(service)
+            states[service.name] = "failed"
+            restarting.discard(service)
+            record(service, message)
+
+        def shutdown():
+            for _, cancelled, _ in checks.values():
+                cancelled.set()
+            try:
+                self.stop_stack([(service, item[0]) for service, item in active.items()])
+            finally:
+                try:
+                    for _, reader in active.values():
+                        reader.close()
+                finally:
+                    if owned_compose:
+                        try:
+                            output = finish(self.root, owned_compose, env)
+                        except ComposeError as error:
+                            raise RunError(f"[{owned_compose.name}] Не удалось остановить Compose: {error}") from error
+                        if output:
+                            record(owned_compose, output)
+
+        restarting = set()
+        with socket.socket(socket.AF_UNIX) as listener, ExitStack() as files:
             listener.bind(os.fspath(CONTROL))
             try:
                 listener.listen()
                 listener.settimeout(0.1)
-                with ExitStack() as readers:
-                    try:
-                        remaining = iter(services)
-                        pending = None
-                        ready = threading.Event()
-                        ready.set()
-                        state = "starting"
-                        while not self.interrupted:
-                            self.check_log()
-                            for service, child in children:
-                                if (code := peek_exit(child)) is not None:
-                                    raise RunError(f"[{service.name}] Сервис завершился с кодом {code}.")
-                            if state == "starting" and ready.is_set():
-                                if pending:
-                                    self.report(f"[{pending.name}] Сервис готов.")
-                                pending = next(remaining, None)
-                                if pending is None:
-                                    state = "ready"
-                                    self.report("Все сервисы готовы.")
-                                else:
-                                    child = readers.enter_context(
-                                        self.child(f"[{pending.name}] Запуск сервиса", pending.start, env)
-                                    )
-                                    children.append((pending, child))
-                                    deadline = time.monotonic() + pending.health_timeout
-                                    ready = threading.Event()
-                                    if pending.port is None:
-                                        ready.set()
-                                    else:
-                                        threading.Thread(
-                                            target=poll_service,
-                                            args=(pending, deadline, cancelled, ready),
-                                            daemon=True,
-                                        ).start()
-                            elif state == "starting" and time.monotonic() >= deadline:
-                                raise RunError(
-                                    f"[{pending.name}] Сервис не готов за {pending.health_timeout:g} с. "
-                                    "Проверьте devtool logs."
-                                )
-
-                            try:
-                                connection, _ = listener.accept()
-                            except TimeoutError:
+                try:
+                    for service in services:
+                        path = STATE / f"service-{service.name}.log"
+                        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        journals[service] = files.enter_context(os.fdopen(fd, "ab", buffering=0))
+                    while not self.interrupted:
+                        self.check_log()
+                        for service, (child, _) in list(active.items()):
+                            code = peek_exit(child)
+                            if code is None:
                                 continue
-                            with connection:
-                                connection.settimeout(0.25)
-                                try:
-                                    with connection.makefile("rb") as stream:
-                                        request = stream.read(len(STATUS) + 1)
-                                    if request == STOP:
-                                        requester = socket.socket(fileno=os.dup(connection.fileno()))
-                                        break
-                                    if request == STATUS:
-                                        connection.sendall(state.encode("ascii"))
-                                except OSError:
-                                    continue
-                    finally:
-                        cancelled.set()
-                        listener.close()
-                        CONTROL.unlink(missing_ok=True)
-                        self.stop_stack(children)
+                            if service.kind == "process" or code:
+                                failed(service, f"Команда завершилась с кодом {code}.")
+                            else:
+                                reap(service)
+                                states[service.name] = "completed" if service.kind == "task" else "ready"
+                                record(service, "Задача выполнена." if service.kind == "task" else "Сервис готов.")
+
+                        for service, (ready, cancelled, deadline) in list(checks.items()):
+                            if ready.is_set():
+                                states[service.name] = "ready"
+                                checks.pop(service)
+                                cancelled.set()
+                                restarting.discard(service)
+                                record(service, "Сервис готов.")
+                            elif time.monotonic() >= deadline:
+                                failed(service, f"Сервис не готов за {service.health_timeout:g} с. Проверьте devtool logs.")
+
+                        if not completed_startup and (
+                            pending is None or states[pending.name] in ("ready", "completed")
+                        ):
+                            pending = next(remaining, None)
+                            if pending is None:
+                                completed_startup = True
+                                self.report("Все сервисы готовы.")
+                            else:
+                                command = pending.start
+                                if pending.kind == "compose":
+                                    try:
+                                        command = begin(self.root, pending, env)
+                                    except ComposeError as error:
+                                        raise RunError(f"[{pending.name}] Docker Compose: {error}") from error
+                                    owned_compose = pending
+                                launch(pending, command)
+
+                        try:
+                            connection, _ = listener.accept()
+                        except TimeoutError:
+                            continue
+                        with connection:
+                            connection.settimeout(0.25)
+                            try:
+                                with connection.makefile("rb") as stream:
+                                    request = stream.read(MAX_REQUEST + 1)
+                            except OSError:
+                                continue
+                            if request == STOP:
+                                requester = socket.socket(fileno=os.dup(connection.fileno()))
+                                break
+                            if request == STATUS:
+                                state = "starting"
+                                if completed_startup:
+                                    state = "degraded" if {"failed", "starting"} & set(states.values()) else "ready"
+                                response = state.encode("ascii")
+                            else:
+                                command, _, name = request.partition(b" ")
+                                service = by_name.get(name.decode("ascii", errors="replace"))
+                                if command not in (STATUS, b"restart") or service is None:
+                                    response = "error Неизвестный сервис.".encode()
+                                elif command == STATUS:
+                                    response = states[service.name].encode("ascii")
+                                elif not completed_startup or service.kind != "process":
+                                    response = "error Перезапуск доступен для процессов после запуска стека.".encode()
+                                else:
+                                    try:
+                                        if service in active:
+                                            reap(service)
+                                        restarting.add(service)
+                                        launch(service, service.start)
+                                    except (OSError, RunError) as error:
+                                        restarting.discard(service)
+                                        states[service.name] = "failed"
+                                        record(service, str(error))
+                                        response = ("error " + str(error)).encode()[:MAX_RESPONSE]
+                                    else:
+                                        response = STOPPED
+                            try:
+                                connection.sendall(response)
+                            except OSError:
+                                pass
+                finally:
+                    listener.close()
+                    CONTROL.unlink(missing_ok=True)
+                    shutdown()
                 if requester is not None:
                     try:
                         requester.sendall(STOPPED)

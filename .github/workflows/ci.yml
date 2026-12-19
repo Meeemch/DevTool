@@ -85,3 +85,48 @@ jobs:
           devtool down
           wait "$runner"
           [[ "$(devtool status)" == stopped ]]
+  compose-jobs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Python venv and DevTool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv pipx
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          pipx install .
+      - name: Verify Redis worker and PostgreSQL from the API
+        working-directory: examples/compose-jobs
+        shell: bash
+        run: |
+          devtool doctor
+          devtool up > up.log 2>&1 &
+          runner=$!
+          cleanup() {
+            code=$?
+            trap - EXIT
+            if kill -0 "$runner" 2>/dev/null; then
+              devtool down || kill "$runner"
+            fi
+            wait "$runner" || true
+            if [[ "$code" != 0 ]]; then
+              cat up.log
+            fi
+            exit "$code"
+          }
+          trap cleanup EXIT
+          for attempt in {1..240}; do
+            kill -0 "$runner" 2>/dev/null || exit 1
+            if [[ "$(devtool status)" == ready ]]; then
+              break
+            fi
+            sleep 1
+          done
+          [[ "$(devtool status)" == ready ]]
+          devtool verify
+          .venv/bin/python recovery.py
+          devtool verify
+          devtool down
+          wait "$runner"
+          [[ "$(devtool status)" == stopped ]]

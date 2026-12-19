@@ -17,6 +17,10 @@ class Service:
     port: int | None
     health_path: str | None
     health_timeout: float
+    kind: str = "process"
+    compose_file: Path | None = None
+    compose_services: tuple[str, ...] = ()
+    on_exit: str = "stop"
 
 
 @dataclass(frozen=True)
@@ -111,17 +115,49 @@ def load(root: Path) -> tuple[Config | None, list[str]]:
                     errors.append(f"{label} должен быть таблицей.")
                     continue
                 name = entry.get("name")
-                if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name) or name in names:
-                    errors.append(f"{label}.name должен быть уникальным именем из букв, цифр, _ или -.")
+                if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or name in names:
+                    errors.append(f"{label}.name должен быть уникальным именем до 64 символов из букв, цифр, _ или -.")
                     name = label
                 names.add(name)
+                kind = entry.get("kind", "process")
+                if kind not in ("process", "task", "compose"):
+                    errors.append(f"{label}.kind должен быть process, task или compose.")
+                    continue
+                on_exit = entry.get("on_exit", "stop")
+                if on_exit not in ("stop", "isolate") or (kind != "process" and "on_exit" in entry):
+                    errors.append(f"{label}.on_exit принимает stop или isolate только для process.")
+                if kind != "process":
+                    if any(key in entry for key in ("port", "health_path", "health_timeout")):
+                        errors.append(f"{label}: для {kind} используйте timeout.")
+                    timeout = seconds(entry.get("timeout", 120 if kind == "compose" else 60), f"{label}.timeout")
+                    if kind == "task":
+                        services.append(Service(name, command("start", True, table=entry, label=label),
+                                                None, None, timeout, kind))
+                    else:
+                        if any(service.kind == "compose" for service in services):
+                            errors.append("Допускается один Compose-блок на проект.")
+                        if "start" in entry:
+                            errors.append(f"{label}.start недопустим для Compose.")
+                        compose_file = project_path(root, entry.get("file"))
+                        if compose_file is None or not compose_file.is_file():
+                            errors.append(f"{label}.file должен указывать на существующий Compose-файл внутри проекта.")
+                        targets = entry.get("services")
+                        if (not isinstance(targets, list) or not targets
+                                or not all(isinstance(target, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", target) for target in targets)
+                                or len(set(targets)) != len(targets)):
+                            errors.append(f"{label}.services должен перечислять уникальные имена Compose-сервисов.")
+                            targets = []
+                        services.append(Service(name, None, None, None, timeout, kind, compose_file, tuple(targets)))
+                    continue
+                if "timeout" in entry:
+                    errors.append(f"{label}: для process используйте health_timeout.")
                 service_port, health, service_timeout = readiness(entry, label)
                 if service_port in ports:
                     errors.append(f"{label}.port повторяет порт другого сервиса.")
                 if service_port is not None:
                     ports.add(service_port)
                 services.append(Service(name, command("start", True, table=entry, label=label),
-                                        service_port, health, service_timeout))
+                                        service_port, health, service_timeout, on_exit=on_exit))
 
     verify = None
     verify_timeout = 15.0
