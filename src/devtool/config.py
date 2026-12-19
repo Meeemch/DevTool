@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 import math
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ class Service:
     compose_file: Path | None = None
     compose_services: tuple[str, ...] = ()
     on_exit: str = "stop"
+    depends_on: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +121,16 @@ def load(root: Path) -> tuple[Config | None, list[str]]:
                     errors.append(f"{label}.name должен быть уникальным именем до 64 символов из букв, цифр, _ или -.")
                     name = label
                 names.add(name)
+                dependencies = entry.get("depends_on")
+                if "depends_on" in entry:
+                    if not isinstance(dependencies, list) or not all(isinstance(item, str) for item in dependencies):
+                        errors.append(f"{label}.depends_on должен быть массивом имён сервисов.")
+                        dependencies = []
+                    elif len(set(dependencies)) != len(dependencies):
+                        errors.append(f"{label}.depends_on содержит повторяющиеся имена.")
+                    if name in dependencies:
+                        errors.append(f"{label}.depends_on: сервис не может зависеть от себя.")
+                    dependencies = tuple(dependencies)
                 kind = entry.get("kind", "process")
                 if kind not in ("process", "task", "compose"):
                     errors.append(f"{label}.kind должен быть process, task или compose.")
@@ -132,7 +144,7 @@ def load(root: Path) -> tuple[Config | None, list[str]]:
                     timeout = seconds(entry.get("timeout", 120 if kind == "compose" else 60), f"{label}.timeout")
                     if kind == "task":
                         services.append(Service(name, command("start", True, table=entry, label=label),
-                                                None, None, timeout, kind))
+                                                None, None, timeout, kind, depends_on=dependencies))
                     else:
                         if any(service.kind == "compose" for service in services):
                             errors.append("Допускается один Compose-блок на проект.")
@@ -147,7 +159,8 @@ def load(root: Path) -> tuple[Config | None, list[str]]:
                                 or len(set(targets)) != len(targets)):
                             errors.append(f"{label}.services должен перечислять уникальные имена Compose-сервисов.")
                             targets = []
-                        services.append(Service(name, None, None, None, timeout, kind, compose_file, tuple(targets)))
+                        services.append(Service(name, None, None, None, timeout, kind, compose_file, tuple(targets),
+                                                depends_on=dependencies))
                     continue
                 if "timeout" in entry:
                     errors.append(f"{label}: для process используйте health_timeout.")
@@ -157,7 +170,19 @@ def load(root: Path) -> tuple[Config | None, list[str]]:
                 if service_port is not None:
                     ports.add(service_port)
                 services.append(Service(name, command("start", True, table=entry, label=label),
-                                        service_port, health, service_timeout, on_exit=on_exit))
+                                        service_port, health, service_timeout, on_exit=on_exit,
+                                        depends_on=dependencies))
+
+            graph = {service.name: service.depends_on or () for service in services}
+            for name, predecessors in graph.items():
+                for dependency in predecessors:
+                    if dependency not in graph:
+                        errors.append(f"Сервис {name}: неизвестная зависимость depends_on: {dependency!r}.")
+            if not errors:
+                try:
+                    TopologicalSorter(graph).prepare()
+                except CycleError as error:
+                    errors.append("Цикл в depends_on: " + " → ".join(error.args[1]) + ".")
 
     verify = None
     verify_timeout = 15.0

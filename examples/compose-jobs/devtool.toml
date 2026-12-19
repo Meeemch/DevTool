@@ -12,16 +12,19 @@ timeout = 180
 [[services]]
 name = "migrations"
 kind = "task"
+depends_on = ["infrastructure"]
 start = ["python", "migrate.py"]
 timeout = 20
 
 [[services]]
 name = "worker"
 on_exit = "isolate"
+depends_on = ["migrations"]
 start = ["python", "worker.py"]
 
 [[services]]
 name = "api"
+depends_on = ["migrations"]
 start = ["python", "api.py"]
 port = 8088
 health_path = "/healthz"

@@ -435,10 +435,16 @@ class Runner:
         states = {service.name: "pending" for service in services}
         by_name = {service.name: service for service in services}
         completed_startup = False
-        pending = None
-        remaining = iter(services)
+        startup_dependencies = {service.name: service.depends_on or () for service in services}
+        if all(service.depends_on is None for service in services):
+            # Preserve the startup order for configurations without explicit dependencies.
+            for previous, service in zip(services, services[1:]):
+                startup_dependencies[service.name] = (previous.name,)
         requester = None
         owned_compose = None
+
+        def unmet(dependencies):
+            return [name for name in dependencies if states[name] not in ("ready", "completed")]
 
         def record(service, message):
             self.report(f"[{service.name}] {message}", journal=journals[service])
@@ -531,22 +537,22 @@ class Runner:
                             elif time.monotonic() >= deadline:
                                 failed(service, f"Сервис не готов за {service.health_timeout:g} с. Проверьте devtool logs.")
 
-                        if not completed_startup and (
-                            pending is None or states[pending.name] in ("ready", "completed")
-                        ):
-                            pending = next(remaining, None)
-                            if pending is None:
+                        if not completed_startup:
+                            if not unmet(states):
                                 completed_startup = True
                                 self.report("Все сервисы готовы.")
                             else:
-                                command = pending.start
-                                if pending.kind == "compose":
-                                    try:
-                                        command = begin(self.root, pending, env)
-                                    except ComposeError as error:
-                                        raise RunError(f"[{pending.name}] Docker Compose: {error}") from error
-                                    owned_compose = pending
-                                launch(pending, command)
+                                for service in services:
+                                    if states[service.name] != "pending" or unmet(startup_dependencies[service.name]):
+                                        continue
+                                    command = service.start
+                                    if service.kind == "compose":
+                                        try:
+                                            command = begin(self.root, service, env)
+                                        except ComposeError as error:
+                                            raise RunError(f"[{service.name}] Docker Compose: {error}") from error
+                                        owned_compose = service
+                                    launch(service, command)
 
                         try:
                             connection, _ = listener.accept()
@@ -576,6 +582,8 @@ class Runner:
                                     response = states[service.name].encode("ascii")
                                 elif not completed_startup or service.kind != "process":
                                     response = "error Перезапуск доступен для процессов после запуска стека.".encode()
+                                elif missing := unmet(service.depends_on or ()):
+                                    response = ("error Зависимости не готовы: " + ", ".join(missing)).encode()[:MAX_RESPONSE]
                                 else:
                                     try:
                                         if service in active:

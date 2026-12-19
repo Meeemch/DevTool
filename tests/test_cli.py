@@ -478,7 +478,10 @@ with Runner(Path.cwd(), FailingLog()) as runner:
     def test_isolated_service_can_restart_without_stopping_other_services(self):
         self.stack_config(["python", "worker.py"], ["python", "-c", "pass"])
         config = self.root / "devtool.toml"
-        config.write_text(config.read_text().replace('name="second"\n', 'name="second"\non_exit="isolate"\n'))
+        config.write_text(
+            config.read_text().replace('name="first"\n', 'name="first"\ndepends_on=["second"]\n')
+            .replace('name="second"\n', 'name="second"\non_exit="isolate"\n')
+        )
         (self.root / "worker.py").write_text(
             "from pathlib import Path\nimport time\n"
             "print('worker launch', flush=True)\n"
@@ -498,6 +501,10 @@ with Runner(Path.cwd(), FailingLog()) as runner:
         self.assertNotIn("worker failure", self.cli("logs", "first").stdout)
         self.assertEqual(self.cli("verify").returncode, 0)
         self.assertEqual(self.cli("restart", "unknown").returncode, 1)
+        blocked = self.cli("restart", "first")
+        self.assertEqual(blocked.returncode, 1, blocked.stderr)
+        self.assertIn("Зависимости не готовы: second", blocked.stderr)
+        self.assertFalse((self.root / "first.stopped").exists())
         restarted = self.cli("restart", "second")
         self.assertEqual(restarted.returncode, 0, restarted.stderr)
         self.wait_status("ready", proc, output)
@@ -535,6 +542,107 @@ with Runner(Path.cwd(), FailingLog()) as runner:
         self.assertIn("7", result.stderr)
         self.assertTrue((self.root / "first.stopped").exists())
         self.assertEqual(self.cli("status").stdout.strip(), "stopped")
+
+    def dependency_config(self, *services):
+        (self.root / "requirements.txt").touch()
+        (self.root / "devtool.toml").write_text(
+            f'[python]\nversion="{VERSION}"\nrequirements="requirements.txt"\n'
+            + "".join(services)
+        )
+
+    def dependency_service(self, name, script, dependencies=None, kind="task"):
+        return (
+            f'[[services]]\nname="{name}"\nkind="{kind}"\n'
+            f'start={json.dumps(["python", "-c", script])}\n'
+            + (f"depends_on={json.dumps(dependencies)}\n" if dependencies is not None else "")
+        )
+
+    def test_dependencies_start_independent_tasks_in_parallel(self):
+        def rendezvous(name, peer):
+            return (
+                "from pathlib import Path\nimport time\n"
+                f"Path('{name}.started').touch()\n"
+                "deadline = time.monotonic() + 5\n"
+                f"while not Path('{peer}.started').exists():\n"
+                "    assert time.monotonic() < deadline\n    time.sleep(0.02)\n"
+                f"Path('{name}.done').touch()\n"
+            )
+
+        self.dependency_config(
+            self.dependency_service("dependent",
+                                    "from pathlib import Path; assert Path('joined').exists(); Path('final').touch()",
+                                    ["join"]),
+            self.dependency_service("join",
+                                    "from pathlib import Path; assert all(Path(s).exists() for s in ('left.done', 'right.done')); Path('joined').touch()",
+                                    ["right", "left"]),
+            self.dependency_service("left", rendezvous("left", "right"), []),
+            self.dependency_service("right", rendezvous("right", "left")),
+            self.dependency_service("unrelated", """
+from pathlib import Path
+import time
+deadline = time.monotonic() + 5
+while not Path('final').exists():
+    assert time.monotonic() < deadline
+    time.sleep(0.02)
+"""),
+        )
+        proc, output = self.start()
+        self.wait_status("ready", proc, output)
+        self.assertTrue((self.root / "final").exists())
+        self.assertEqual(self.cli("down").returncode, 0)
+        self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_dependencies_block_descendants_on_task_failure(self):
+        self.dependency_config(
+            self.dependency_service("leaf", "from pathlib import Path; Path('leaf.started').touch()", ["child"]),
+            self.dependency_service("child", "from pathlib import Path; Path('child.started').touch()", ["broken"]),
+            self.dependency_service("broken", """
+from pathlib import Path
+import time
+deadline = time.monotonic() + 5
+while not Path('independent.started').exists():
+    assert time.monotonic() < deadline
+    time.sleep(0.02)
+raise SystemExit(7)
+""", []),
+            self.dependency_service("independent", """
+from pathlib import Path
+import signal
+import time
+def stop(*args):
+    Path('independent.stopped').touch()
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, stop)
+Path('independent.started').touch()
+while True:
+    time.sleep(0.1)
+""", kind="process"),
+        )
+        result = self.cli("up")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("[broken]", result.stderr)
+        self.assertIn("7", result.stderr)
+        self.assertFalse((self.root / "child.started").exists())
+        self.assertFalse((self.root / "leaf.started").exists())
+        self.assertTrue((self.root / "independent.stopped").exists())
+        self.assertEqual(self.cli("status").stdout.strip(), "stopped")
+
+    def test_dependencies_reject_invalid_graph(self):
+        for dependencies, predecessor, expected in (
+            (["absent"], [], "неизвестная зависимость"),
+            (["second"], ["first"], "Цикл"),
+            (["first"], [], "зависеть от себя"),
+            (["second", "second"], [], "повторяющиеся имена"),
+            ("second", [], "массивом имён"),
+        ):
+            with self.subTest(dependencies=dependencies, predecessor=predecessor):
+                self.dependency_config(
+                    self.dependency_service("first", "pass", dependencies),
+                    self.dependency_service("second", "pass", predecessor),
+                )
+                result = self.cli("doctor")
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(expected, result.stderr)
 
     def compose_fixture(self, task, timeout=5):
         (self.root / "requirements.txt").touch()
